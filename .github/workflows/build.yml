@@ -1,0 +1,33 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v6
+
+      - name: setup jdk 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: setup gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.8.2'
+
+      - name: build
+        run: gradle build --no-daemon
+
+      - name: upload mod jar
+        uses: actions/upload-artifact@v7
+        with:
+          name: unstablerealm-mod
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
