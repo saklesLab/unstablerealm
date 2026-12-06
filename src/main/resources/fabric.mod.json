@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "unstablerealm",
+  "version": "0.1.0",
+  "name": "Unstable Realms",
+  "description": "Orbital strike fishing rods and event tools inspired by Unstable-SMP-style gameplay. Part 1: core rod system + 11 orbitals.",
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.unstablerealm.UnstableRealms"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
