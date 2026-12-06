@@ -655,7 +655,7 @@ public class UnstableRealms implements ModInitializer {
                 // Uses the vanilla /tp command so it works across mapping changes.
                 String cmd = String.format(Locale.ROOT, "tp %s %d %d %d",
                         p.getUuidAsString(), (int) p.getX(), voidY, (int) p.getZ());
-                server.getCommandManager().executeWithPrefix(server.getCommandSource(), cmd);
+                server.getCommandManager().parseAndExecute(server.getCommandSource(), cmd);
             });
             return null;
         }
