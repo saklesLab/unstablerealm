@@ -1,1 +1,18 @@
-h
+{
+  "schemaVersion": 1,
+  "id": "unstable_orbitals",
+  "version": "0.2.0",
+  "name": "Unstable Orbitals",
+  "description": "Orbital strike fishing rods inspired by the Unstable SMP series. Stage 1: rods, /unstable orbitals commands, spent-rod protection.",
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.unstablerealm.UnstableRealms"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
