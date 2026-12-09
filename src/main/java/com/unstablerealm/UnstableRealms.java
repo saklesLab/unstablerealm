@@ -479,10 +479,10 @@ public class UnstableRealms implements ModInitializer {
                 UUID id = p.getUuid();
                 String cursedChunk = CURSED.get(id);
                 if (cursedChunk == null) return;
-                String dim = p.getWorld().getRegistryKey().getValue().toString();
+                String dim = p.getEntityWorld().getRegistryKey().getValue().toString();
                 ChunkPos cp = new ChunkPos(p.getBlockPos());
                 if (cursedChunk.equals(chunkKey(dim, cp))) {
-                    String cmd = "ban " + p.getGameProfile().getName() + " " + Config.get().chunkBanReason;
+                    String cmd = "ban " + p.getGameProfile().name() + " " + Config.get().chunkBanReason;
                     server.getCommandManager().parseAndExecute(server.getCommandSource(), cmd);
                 }
                 CURSED.remove(id);
@@ -494,7 +494,7 @@ public class UnstableRealms implements ModInitializer {
                 for (UUID id : new ArrayList<>(CURSED.keySet())) {
                     ServerPlayerEntity p = server.getPlayerManager().getPlayer(id);
                     if (p == null) continue;   // offline: stays cursed until they disconnect/rejoin logic above handles it
-                    String dim = p.getWorld().getRegistryKey().getValue().toString();
+                    String dim = p.getEntityWorld().getRegistryKey().getValue().toString();
                     ChunkPos cp = new ChunkPos(p.getBlockPos());
                     if (!CURSED.get(id).equals(chunkKey(dim, cp))) {
                         clearCurse(id);
@@ -508,7 +508,7 @@ public class UnstableRealms implements ModInitializer {
             server.getCommandManager().parseAndExecute(server.getCommandSource(), "pardon " + playerName);
             int cleared = 0;
             for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
-                if (p.getGameProfile().getName().equalsIgnoreCase(playerName) && CURSED.remove(p.getUuid()) != null) cleared++;
+                if (p.getGameProfile().name().equalsIgnoreCase(playerName) && CURSED.remove(p.getUuid()) != null) cleared++;
             }
             save();
             return cleared;
@@ -661,7 +661,7 @@ public class UnstableRealms implements ModInitializer {
                 double dx = e.getX() - x, dz = e.getZ() - z;
                 double len = Math.max(0.1, Math.sqrt(dx * dx + dz * dz));
                 e.setVelocity(dx / len * c.stabKnockback, c.stabKnockback * 1.4, dz / len * c.stabKnockback);
-                e.velocityModified = true;
+                e.velocityDirty = true;
             }
         }
 
@@ -928,7 +928,7 @@ public class UnstableRealms implements ModInitializer {
                 for (UUID id : victims) {
                     ServerPlayerEntity p = server.getPlayerManager().getPlayer(id);
                     if (p == null || !p.isAlive()) continue;
-                    Tp.to(p.getWorld(), dim, p, p.getX(), voidY, p.getZ());
+                    Tp.to((ServerWorld) p.getEntityWorld(), dim, p, p.getX(), voidY, p.getZ());
                 }
             });
             return null;
@@ -1020,13 +1020,9 @@ public class UnstableRealms implements ModInitializer {
             BlockPos pos = BlockPos.ofFloored(t.x, t.y + 1, t.z);
             if (!w.getBlockState(pos).isAir()) pos = pos.up();
             w.setBlockState(pos, Blocks.SHULKER_BOX.getDefaultState(), Block.NOTIFY_ALL);
-            BlockEntity be = w.getBlockEntity(pos);
-            if (be != null) {
-                NbtCompound nbt = new NbtCompound();
-                nbt.putString("CustomName", "{\"text\":\"???\",\"color\":\"dark_gray\"}");
-                be.readNbt(nbt, w.getRegistryManager());
-                be.markDirty();
-            }
+            // No custom name here: BlockEntity's NBT-read API keeps changing across versions,
+            // and the name was purely cosmetic, so a plain shulker box is used instead of
+            // risking another build break over a "???" label.
             ChunkBanStore.addTrap(w.getRegistryKey().getValue().toString(), pos);
             return null;
         }
@@ -1038,9 +1034,9 @@ public class UnstableRealms implements ModInitializer {
 
         public static String fire(ServerWorld w, ServerPlayerEntity caster, NbtCompound data) {
             if (!data.getDouble("sx").isPresent()) return "This rod has no destination set.";
-            double x = data.getDouble("sx").orElse(0);
-            double y = data.getDouble("sy").orElse(0);
-            double z = data.getDouble("sz").orElse(0);
+            double x = data.getDouble("sx").orElse(0.0);
+            double y = data.getDouble("sy").orElse(0.0);
+            double z = data.getDouble("sz").orElse(0.0);
             String dim = data.getString("sdim").orElse(w.getRegistryKey().getValue().toString());
             Tp.to(w, dim, caster, x, y, z);
             return null;
@@ -1108,7 +1104,7 @@ public class UnstableRealms implements ModInitializer {
             // the caster, matching how this command behaves when a person types it themselves.
             String spawnCmd = String.format(Locale.ROOT, "vexbot null portalspawn ~1 ~ ~ %d %d cluster", bots, portals);
             server.getCommandManager().parseAndExecute(caster.getCommandSource(), spawnCmd);
-            String joinCmd = "vexbot team join null " + caster.getGameProfile().getName();
+            String joinCmd = "vexbot team join null " + caster.getGameProfile().name();
             server.getCommandManager().parseAndExecute(caster.getCommandSource(), joinCmd);
             return null;
         }
@@ -1192,7 +1188,7 @@ public class UnstableRealms implements ModInitializer {
                 return ActionResult.FAIL;
             }
 
-            Vec3d target = player.getPos();
+            Vec3d target = player.getEntityPos();
             if (type.needsAim) {
                 HitResult hit = user.raycast(cfg.maxCastRange, 0.0F, false);
                 if (hit.getType() == HitResult.Type.MISS) {
@@ -1396,7 +1392,7 @@ public class UnstableRealms implements ModInitializer {
                 return 0;
             }
             Set<String> names = new LinkedHashSet<>();
-            for (ServerPlayerEntity p : targets) names.add(p.getGameProfile().getName());
+            for (ServerPlayerEntity p : targets) names.add(p.getGameProfile().name());
             NbtCompound params = new NbtCompound();
             params.putString("players", String.join(",", names));
             player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.MAFIA, true, params));
@@ -1406,7 +1402,7 @@ public class UnstableRealms implements ModInitializer {
 
         private static Set<String> namesOf(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
             Set<String> names = new LinkedHashSet<>();
-            for (ServerPlayerEntity p : EntityArgumentType.getPlayers(ctx, "players")) names.add(p.getGameProfile().getName());
+            for (ServerPlayerEntity p : EntityArgumentType.getPlayers(ctx, "players")) names.add(p.getGameProfile().name());
             return names;
         }
 
