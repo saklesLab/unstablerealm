@@ -1,10 +1,13 @@
 {
   "schemaVersion": 1,
   "id": "unstable_orbitals",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "name": "Unstable Orbitals",
-  "description": "Orbital strike fishing rods inspired by the Unstable SMP series. Stage 1: rods, /unstable orbitals commands, spent-rod protection.",
+  "description": "Orbital strike fishing rods inspired by the Unstable SMP series. Nuke mechanics are based on Orbital+ by Jhiro, used with the author's permission.",
   "license": "MIT",
+  "contributors": [
+    "Jhiro (Orbital+): Nuke mechanics, used with the author's permission"
+  ],
   "environment": "*",
   "entrypoints": {
     "main": ["com.unstablerealm.UnstableRealms"]
