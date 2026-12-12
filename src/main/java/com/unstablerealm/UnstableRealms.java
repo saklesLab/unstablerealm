@@ -1505,8 +1505,8 @@ public class UnstableRealms implements ModInitializer {
             params.putDouble("sz", z);
             params.putString("sdim", src.getWorld().getRegistryKey().getValue().toString());
             try {
-                var registry = ctx.getSource().getServer().getRegistryManager().get(RegistryKeys.ENCHANTMENT);
-                var curse = registry.getEntry(Enchantments.VANISHING_CURSE).orElse(null);
+                var curse = ctx.getSource().getServer().getRegistryManager()
+                        .getOptionalEntry(Enchantments.VANISHING_CURSE).orElse(null);
                 for (int i = 0; i < amount; i++) {
                     ItemStack stack = OrbitalRodItem.create(OrbitalType.TOTEM_STASIS, false, params);
                     if (curse != null) EnchantmentHelper.apply(stack, builder -> builder.add(curse, 1));
@@ -1552,8 +1552,8 @@ public class UnstableRealms implements ModInitializer {
             params.putString("players", String.join(",", names));
             ItemStack stack = null;
             try {
-                var registry = ctx.getSource().getServer().getRegistryManager().get(RegistryKeys.ENCHANTMENT);
-                var curse = registry.getEntry(Enchantments.VANISHING_CURSE).orElse(null);
+                var curse = ctx.getSource().getServer().getRegistryManager()
+                        .getOptionalEntry(Enchantments.VANISHING_CURSE).orElse(null);
                 for (int i = 0; i < amount; i++) {
                     stack = OrbitalRodItem.create(OrbitalType.TOTEM_OF_NULL, false, params);
                     if (curse != null) {
