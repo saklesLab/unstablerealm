@@ -49,6 +49,8 @@ import net.minecraft.command.argument.IdentifierArgumentType;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.LoreComponent;
 import net.minecraft.component.type.NbtComponent;
+import net.minecraft.enchantment.Enchantments;
+import net.minecraft.enchantment.EnchantmentHelper;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
@@ -197,6 +199,8 @@ public class UnstableRealms implements ModInitializer {
 
         public static void to(ServerWorld fromWorld, String toDimensionId, ServerPlayerEntity p, double x, double y, double z) {
             fromWorld.spawnParticles(ParticleTypes.PORTAL, p.getX(), p.getY() + 1, p.getZ(), 40, 0.4, 0.8, 0.4, 0.1);
+            fromWorld.playSound(null, p.getX(), p.getY(), p.getZ(),
+                    SoundEvents.ENTITY_ENDERMAN_TELEPORT, SoundCategory.PLAYERS, 1.0F, 1.0F);
             MinecraftServer server = fromWorld.getServer();
             String cmd = String.format(Locale.ROOT, "execute in %s run tp %s %.2f %.2f %.2f",
                     toDimensionId, p.getUuidAsString(), x, y, z);
@@ -206,6 +210,7 @@ public class UnstableRealms implements ModInitializer {
                         net.minecraft.registry.RegistryKeys.WORLD, Identifier.of(toDimensionId.replace("minecraft:", ""))));
                 ServerWorld w2 = dest != null ? dest : fromWorld;
                 w2.spawnParticles(ParticleTypes.PORTAL, x, y + 1, z, 40, 0.4, 0.8, 0.4, 0.1);
+                w2.playSound(null, x, y, z, SoundEvents.ENTITY_ENDERMAN_TELEPORT, SoundCategory.PLAYERS, 1.0F, 1.0F);
             });
         }
     }
@@ -270,7 +275,7 @@ public class UnstableRealms implements ModInitializer {
         public double railgunSpeed = 6.0;           // much faster fall
         public double railgunSpread = 3.0;
         public int railgunLifetimeTicks = 60;
-        public double railgunDamage = 1000;         // explicit damage override: one-shots anything
+        public double railgunDamage = 12.0;         // 6 hearts
 
         // mob
         public int mobMaxAmount = 500;
@@ -293,17 +298,21 @@ public class UnstableRealms implements ModInitializer {
         // lightning - one point, heavy damage
         public int lightningStrikes = 12;
         public int lightningDelayTicks = 4;
-        public double lightningExtraDamage = 1000;
+        public double lightningExtraDamage = 18.0;  // 9 hearts
 
-        // chunk eater - 5-chunk radius around the caster
+        // chunk eater - 5-chunk radius around the caster, keeps the caster's own chunk intact.
+        // No TNT entities anymore: just the explosion sound/particles, so this is fast.
         public int chunkEaterRadius = 5;            // in chunks
-        public int chunkEaterTntPerChunk = 30;
-        public int chunkEaterLayersPerTick = 10;
+        public int chunkEaterLayersPerTick = 40;    // still batched a little to avoid the packet-size crash
+
 
         // chunk ban
-        public String chunkBanReason = "Internal Exception: io.netty.handler.codec.DecoderException: "
+        public String chunkBanReason = "\u00A77Internal Exception: io.netty.handler.codec.DecoderException: "
                 + "java.lang.RuntimeException: Tried to read NBT tag that was too big; "
                 + "tried to allocate: 2097163bytes where max allowed: 2097152";
+                // "\u00A77" is the legacy color code for gray ("§7"), written as an escape so it
+                // survives being typed/edited in plain text; it should make the ban-screen text
+                // readable instead of blending into the dark background.
 
         // thorns machine
         public double thornsDamage = 2.0;
@@ -533,6 +542,7 @@ public class UnstableRealms implements ModInitializer {
         LIGHTNING("lightning", "Lightning Storm", Formatting.YELLOW, "Repeated lightning strikes hammer one point.", true),
         THORNS("thorns", "Thorns Machine", Formatting.DARK_GREEN, "Toggle: tagged players take repeating damage until you pull it again or they die.", false),
         TOTEM_OF_NULL("totem_of_null", "Totem of Null", Formatting.DARK_PURPLE, "Held item for Null Orbital. Its own 'pops on death' trigger is not wired up yet.", false),
+        TOTEM_STASIS("totemstasis", "Totem Stasis", Formatting.LIGHT_PURPLE, "A real totem that should teleport you to fixed coordinates when it pops. Trigger not wired up yet.", false),
         NULL_ORBITAL("null", "Null Orbital", Formatting.DARK_GRAY, "Needs the Totem of Null in your offhand; summons the Null army via Vexbot.", false);
 
         public final String commandId;
@@ -584,6 +594,7 @@ public class UnstableRealms implements ModInitializer {
                 case LIGHTNING -> LightningOrbital.fire(w, t);
                 case THORNS -> ThornsOrbital.fire(w, data);
                 case TOTEM_OF_NULL -> "This item has no right-click effect; hold it in your offhand for Null Orbital.";
+                case TOTEM_STASIS -> "This totem's trigger is not wired up yet; it does nothing on right-click.";
                 case NULL_ORBITAL -> NullOrbital.fire(w, caster, data);
             };
         }
@@ -591,45 +602,47 @@ public class UnstableRealms implements ModInitializer {
 
     // ------------------------------------------------------------------ orbitals
 
-    /** Rings of TNT form directly on the ground around the target, rotated ring-to-ring into a spiral. */
+    /**
+     * Nuke mechanics ported from Orbital+ by Jhiro, used with the author's permission
+     * (credited in fabric.mod.json). This is their "default" nuke: a few TNT hang still 67
+     * blocks above the target, then ring after ring of TNT spawn at that same point and sit
+     * still for 3 ticks before every one gets its outward velocity at once - each ring faster
+     * than the last - so the whole burst expands together and lands as concentric rings.
+     */
     public static final class NukeOrbital {
         private NukeOrbital() {}
 
         public static String fire(ServerWorld w, ServerPlayerEntity caster, Vec3d t, NbtCompound data) {
             Config c = Config.get();
             int rings = Math.max(1, data.getInt("rings").orElse(c.nukeDefaultRings));
-            double cx = t.x, cy = t.y, cz = t.z;
+            double x = t.x, y = t.y + 67.0, z = t.z;
+            double baseSpeed = 0.025, speedStep = 0.2;
+            Map<UUID, Vec3d> delayedVectors = new HashMap<>();
             Random rnd = w.getRandom();
 
-            List<double[]> targets = new ArrayList<>();
-            double step = c.nukeRadius / 10.0;
-            double spiralTwist = Math.PI / 5;    // each ring is rotated further than the last: the spiral look
-            for (int ring = 1; ring <= rings && targets.size() < c.nukeMaxTnt; ring++) {
-                double radius = step * ring;
-                int count = Math.max(6, (int) Math.round(2 * Math.PI * radius / Math.max(0.5, c.nukeSpacing)));
-                double offset = ring * spiralTwist;
-                for (int k = 0; k < count && targets.size() < c.nukeMaxTnt; k++) {
-                    if (rnd.nextDouble() < c.nukeSkipChance) continue;
-                    double ang = offset + Math.PI * 2 * k / count;
-                    double r = radius + (rnd.nextDouble() - 0.5) * c.nukeSpacing;
-                    targets.add(new double[]{cx + Math.cos(ang) * r, cz + Math.sin(ang) * r});
+            for (int i = 0; i < 5 && delayedVectors.size() < c.nukeMaxTnt; i++) {
+                TntEntity tnt = new TntEntity(w, x, y, z, caster);
+                tnt.setFuse(80);
+                w.spawnEntity(tnt);
+                delayedVectors.put(tnt.getUuid(), Vec3d.ZERO);
+            }
+            for (int r = 1; r <= rings && delayedVectors.size() < c.nukeMaxTnt; r++) {
+                double ringSpeed = baseSpeed + r * speedStep;
+                int tntCount = 90 + (r - 1);
+                for (int i = 0; i < tntCount && delayedVectors.size() < c.nukeMaxTnt; i++) {
+                    double angle = rnd.nextDouble() * Math.PI * 2;
+                    TntEntity tnt = new TntEntity(w, x, y, z, caster);
+                    tnt.setFuse(80);
+                    w.spawnEntity(tnt);
+                    delayedVectors.put(tnt.getUuid(), new Vec3d(Math.cos(angle) * ringSpeed, 0, Math.sin(angle) * ringSpeed));
                 }
             }
-            int batch = Math.max(1, c.nukeBatch);
-            int batches = (targets.size() + batch - 1) / batch;
-            for (int b = 0; b < batches; b++) {
-                final int start = b * batch;
-                Scheduler.later(1 + b, () -> {
-                    int end = Math.min(targets.size(), start + batch);
-                    for (int i = start; i < end; i++) {
-                        double[] d = targets.get(i);
-                        double groundY = w.getTopY(Heightmap.Type.MOTION_BLOCKING, (int) Math.floor(d[0]), (int) Math.floor(d[1]));
-                        TntEntity tnt = new TntEntity(w, d[0], groundY + c.nukeHeight, d[1], caster);
-                        tnt.setFuse(c.nukeFuseTicks);
-                        w.spawnEntity(tnt);
-                    }
-                });
-            }
+            Scheduler.later(3, () -> {
+                for (Map.Entry<UUID, Vec3d> e : delayedVectors.entrySet()) {
+                    Entity ent = w.getEntity(e.getKey());
+                    if (ent instanceof TntEntity tnt) tnt.setVelocity(e.getValue());
+                }
+            });
             return null;
         }
     }
@@ -685,16 +698,19 @@ public class UnstableRealms implements ModInitializer {
         }
     }
 
-    /** Armored wolves appear at the caster's own feet and hunt until they die - no despawn. */
+    /** Armored wolves appear at coordinates fixed when the rod was made, and hunt until they die - no despawn. */
     public static final class WolvesOrbital {
         private WolvesOrbital() {}
 
         public static String fire(ServerWorld w, ServerPlayerEntity caster, NbtCompound data) {
+            if (!data.getDouble("wx").isPresent()) return "This rod has no destination set.";
             Config c = Config.get();
             int count = Math.min(data.getInt("wolf").orElse(20), c.wolfMax);
             int per = Math.max(1, c.wolfBatch);
             Random rnd = w.getRandom();
-            double cx = caster.getX(), cy = caster.getY(), cz = caster.getZ();
+            double cx = data.getDouble("wx").orElse(0.0);
+            double cy = data.getDouble("wy").orElse(0.0);
+            double cz = data.getDouble("wz").orElse(0.0);
             PlayerEntity victim = w.getClosestPlayer(cx, cy, cz, c.wolfTargetRange, e -> e != caster);
 
             for (int b = 0; b * per < count; b++) {
@@ -904,7 +920,7 @@ public class UnstableRealms implements ModInitializer {
         }
     }
 
-    /** Targets are picked with EntityArgumentType.players() at creation time for real tab-complete. */
+    /** Targets are space-separated names baked into the rod at creation time (offline names allowed). */
     public static final class MafiaOrbital {
         private MafiaOrbital() {}
 
@@ -935,10 +951,13 @@ public class UnstableRealms implements ModInitializer {
         }
     }
 
-    /** Clears a 5-chunk radius around the caster, chunk by chunk, with explosion-style particles. */
+    /**
+     * Clears every chunk in a radius around the caster EXCEPT the one the caster is standing on.
+     * No TNT entities: just the explosion sound and particles, so it is fast. Blocks still clear
+     * a little at a time per tick (not all 121 chunks in one instant) - that limit is what keeps
+     * this from re-triggering the same packet-size crash a real TNT-rain version hit earlier.
+     */
     public static final class ChunkEaterOrbital {
-        private static final int TNT_PER_TICK = 20;
-
         private ChunkEaterOrbital() {}
 
         public static String fire(ServerWorld w, ServerPlayerEntity caster) {
@@ -947,43 +966,29 @@ public class UnstableRealms implements ModInitializer {
             List<ChunkPos> chunks = new ArrayList<>();
             for (int dx = -c.chunkEaterRadius; dx <= c.chunkEaterRadius; dx++) {
                 for (int dz = -c.chunkEaterRadius; dz <= c.chunkEaterRadius; dz++) {
+                    if (dx == 0 && dz == 0) continue;   // keep the caster's own chunk
                     chunks.add(new ChunkPos(center.x + dx, center.z + dz));
                 }
             }
-            for (ServerPlayerEntity p : w.getPlayers()) {
-                p.sendMessage(Text.literal("WARNING: Chunk Eater inbound, " + c.chunkEaterRadius + "-chunk radius")
-                        .formatted(Formatting.RED, Formatting.BOLD), false);
+            w.playSound(null, caster.getX(), caster.getY(), caster.getZ(),
+                    SoundEvents.ENTITY_GENERIC_EXPLODE, SoundCategory.BLOCKS, 4.0F, 0.8F);
+            for (ChunkPos cp : chunks) {
+                double px = cp.getStartX() + 8, pz = cp.getStartZ() + 8;
+                double py = w.getTopY(Heightmap.Type.MOTION_BLOCKING, (int) px, (int) pz);
+                w.spawnParticles(ParticleTypes.EXPLOSION_EMITTER, px, py, pz, 3, 6, 3, 6, 0);
             }
             Set<String> protectedIds = new HashSet<>(c.protectedBlocks);
             int maxY = w.getBottomY() + w.getHeight() - 1;
-            eatChunk(w, caster, chunks, 0, maxY, w.getBottomY(), Math.max(1, c.chunkEaterLayersPerTick), protectedIds);
+            eatChunk(w, chunks, 0, maxY, w.getBottomY(), Math.max(1, c.chunkEaterLayersPerTick), protectedIds);
             return null;
         }
 
-        private static void eatChunk(ServerWorld w, ServerPlayerEntity caster, List<ChunkPos> chunks, int index,
+        private static void eatChunk(ServerWorld w, List<ChunkPos> chunks, int index,
                                       int maxY, int minY, int layersPerTick, Set<String> prot) {
             if (index >= chunks.size()) return;
             ChunkPos cp = chunks.get(index);
-            int sx = cp.getStartX(), sz = cp.getStartZ();
-            Random rnd = w.getRandom();
-            Config c = Config.get();
-            int batches = (int) Math.ceil(c.chunkEaterTntPerChunk / (double) TNT_PER_TICK);
-            for (int b = 0; b < batches; b++) {
-                final int start = b * TNT_PER_TICK;
-                Scheduler.later(1 + b, () -> {
-                    int end = Math.min(c.chunkEaterTntPerChunk, start + TNT_PER_TICK);
-                    for (int i = start; i < end; i++) {
-                        double px = sx + rnd.nextDouble() * 16, pz = sz + rnd.nextDouble() * 16;
-                        double py = w.getTopY(Heightmap.Type.MOTION_BLOCKING, (int) px, (int) pz) + 20;
-                        TntEntity tnt = new TntEntity(w, px, py, pz, caster);
-                        tnt.setFuse(20 + rnd.nextInt(20));
-                        w.spawnEntity(tnt);
-                        w.spawnParticles(ParticleTypes.EXPLOSION_EMITTER, px, py, pz, 1, 0, 0, 0, 0);
-                    }
-                });
-            }
-            Scheduler.later(batches + 5, () -> eat(w, sx, sz, maxY, minY, layersPerTick, prot,
-                    () -> eatChunk(w, caster, chunks, index + 1, maxY, minY, layersPerTick, prot)));
+            eat(w, cp.getStartX(), cp.getStartZ(), maxY, minY, layersPerTick, prot,
+                    () -> eatChunk(w, chunks, index + 1, maxY, minY, layersPerTick, prot));
         }
 
         private static void eat(ServerWorld w, int sx, int sz, int y, int minY, int layersPerTick, Set<String> prot, Runnable onDone) {
@@ -999,7 +1004,6 @@ public class UnstableRealms implements ModInitializer {
                         w.setBlockState(m, Blocks.AIR.getDefaultState(), Block.NOTIFY_LISTENERS);
                     }
                 }
-                if (y % 8 == 0) w.spawnParticles(ParticleTypes.EXPLOSION_EMITTER, sx + 8, y, sz + 8, 2, 4, 1, 4, 0);
                 y--;
                 done++;
             }
@@ -1099,10 +1103,11 @@ public class UnstableRealms implements ModInitializer {
             Config c = Config.get();
             int bots = data.getInt("bots").orElse(c.nullDefaultBots);
             int portals = data.getInt("portals").orElse(c.nullDefaultPortals);
+            String variant = data.getString("variant").orElse("cluster");
             MinecraftServer server = w.getServer();
             // Uses the caster's own command source so the "~1 ~ ~" offsets resolve relative to
             // the caster, matching how this command behaves when a person types it themselves.
-            String spawnCmd = String.format(Locale.ROOT, "vexbot null portalspawn ~1 ~ ~ %d %d cluster", bots, portals);
+            String spawnCmd = String.format(Locale.ROOT, "vexbot null portalspawn ~1 ~ ~ %d %d %s", bots, portals, variant);
             server.getCommandManager().parseAndExecute(caster.getCommandSource(), spawnCmd);
             String joinCmd = "vexbot team join null " + caster.getGameProfile().name();
             server.getCommandManager().parseAndExecute(caster.getCommandSource(), joinCmd);
@@ -1204,8 +1209,7 @@ public class UnstableRealms implements ModInitializer {
                 return ActionResult.FAIL;
             }
 
-            sw.playSound(null, player.getX(), player.getY(), player.getZ(),
-                    SoundEvents.BLOCK_BEACON_ACTIVATE, SoundCategory.PLAYERS, 1.0F, 0.7F);
+            // No cast sound for any orbital. Only teleports make a sound (ender-style, from Tp.to).
             player.sendMessage(Text.literal(type.displayName + " activated").formatted(type.color), true);
 
             if (oneTime) {
@@ -1230,7 +1234,7 @@ public class UnstableRealms implements ModInitializer {
             stack.set(DataComponentTypes.CUSTOM_DATA, NbtComponent.of(nbt));
             stack.set(DataComponentTypes.ITEM_NAME, Text.literal(type.displayName).formatted(type.color));
             stack.set(DataComponentTypes.ITEM_MODEL, Identifier.of("minecraft",
-                    type == OrbitalType.TOTEM_OF_NULL ? "totem_of_undying" : "fishing_rod"));
+                    (type == OrbitalType.TOTEM_OF_NULL || type == OrbitalType.TOTEM_STASIS) ? "totem_of_undying" : "fishing_rod"));
 
             List<Text> lore = new ArrayList<>();
             lore.add(line(type.description, Formatting.GRAY));
@@ -1285,7 +1289,12 @@ public class UnstableRealms implements ModInitializer {
             LiteralArgumentBuilder<ServerCommandSource> give = literal("give");
             give.then(giveOrbital("nuke", OrbitalType.NUKE, true, spec("rings", IntegerArgumentType.integer(1, 100))));
             give.then(giveOrbital("stab", OrbitalType.STAB, true));
-            give.then(giveOrbital("wolves", OrbitalType.WOLVES, true, spec("wolf", IntegerArgumentType.integer(1, 300))));
+            give.then(literal("wolf").then(argument("x", DoubleArgumentType.doubleArg())
+                    .then(argument("y", DoubleArgumentType.doubleArg())
+                    .then(argument("z", DoubleArgumentType.doubleArg())
+                    .then(argument("wolf", IntegerArgumentType.integer(1, 300))
+                    .then(argument("amount", IntegerArgumentType.integer(1, 64))
+                    .then(argument("breakable", BoolArgumentType.bool()).executes(ctx -> giveWolf(ctx)))))))));
             give.then(giveOrbital("wither", OrbitalType.WITHER, true, spec("wither_skulls", IntegerArgumentType.integer(1, 4000))));
             give.then(giveOrbital("railgun", OrbitalType.RAILGUN, true, spec("arrows", IntegerArgumentType.integer(1, 4000))));
             give.then(giveOrbital("mob", OrbitalType.MOB, true,
@@ -1293,7 +1302,9 @@ public class UnstableRealms implements ModInitializer {
                     spec("mobamount", IntegerArgumentType.integer(1, 500))));
             give.then(giveOrbital("wind_charge", OrbitalType.WIND_CHARGE, true));
             give.then(giveOrbital("stasis_aim", OrbitalType.STASIS_AIM, true));
-            give.then(literal("mafia").then(argument("players", EntityArgumentType.players()).executes(ctx -> giveMafia(ctx))));
+            give.then(literal("mafia").then(argument("amount", IntegerArgumentType.integer(1, 64))
+                    .then(argument("breakable", BoolArgumentType.bool())
+                    .then(argument("players", StringArgumentType.greedyString()).executes(ctx -> giveMafia(ctx))))));
             give.then(giveOrbital("chunk_eater", OrbitalType.CHUNK_EATER, true));
             give.then(giveOrbital("chunk_ban", OrbitalType.CHUNK_BAN, true));
             give.then(giveOrbital("lightning", OrbitalType.LIGHTNING, true, spec("strikes", IntegerArgumentType.integer(1, 100))));
@@ -1302,19 +1313,24 @@ public class UnstableRealms implements ModInitializer {
                     .then(argument("z", DoubleArgumentType.doubleArg())
                     .then(argument("amount", IntegerArgumentType.integer(1, 64))
                     .then(argument("breakable", BoolArgumentType.bool()).executes(ctx -> giveStasis(ctx))))))));
-            give.then(literal("thorns").then(argument("players", EntityArgumentType.players())
-                    .then(argument("amount", IntegerArgumentType.integer(1, 64))
-                    .then(argument("breakable", BoolArgumentType.bool()).executes(ctx -> giveThorns(ctx))))));
-            give.then(literal("totem_of_null").then(argument("players", EntityArgumentType.players())
-                    .executes(ctx -> giveTotemOfNull(ctx))));
+            give.then(literal("totemstasis").then(argument("x", DoubleArgumentType.doubleArg())
+                    .then(argument("y", DoubleArgumentType.doubleArg())
+                    .then(argument("z", DoubleArgumentType.doubleArg())
+                    .then(argument("amount", IntegerArgumentType.integer(1, 64)).executes(ctx -> giveTotemStasis(ctx)))))));
+            give.then(literal("thorns").then(argument("amount", IntegerArgumentType.integer(1, 64))
+                    .then(argument("breakable", BoolArgumentType.bool())
+                    .then(argument("players", StringArgumentType.greedyString()).executes(ctx -> giveThorns(ctx))))));
+            give.then(literal("totem_of_null").then(argument("amount", IntegerArgumentType.integer(1, 64))
+                    .then(argument("players", StringArgumentType.greedyString()).executes(ctx -> giveTotemOfNull(ctx)))));
             give.then(giveOrbital("null", OrbitalType.NULL_ORBITAL, true,
+                    spec("variant", StringArgumentType.word()),
                     spec("bots", IntegerArgumentType.integer(1, 1000)),
                     spec("portals", IntegerArgumentType.integer(1, 1000))));
 
             LiteralArgumentBuilder<ServerCommandSource> commence = literal("commence");
             commence.then(commenceOrbital("nuke", OrbitalType.NUKE, spec("rings", IntegerArgumentType.integer(1, 100))));
             commence.then(commenceOrbital("stab", OrbitalType.STAB));
-            commence.then(commenceOrbital("wolves", OrbitalType.WOLVES, spec("wolf", IntegerArgumentType.integer(1, 300))));
+            commence.then(commenceOrbital("wolf", OrbitalType.WOLVES, spec("wolf", IntegerArgumentType.integer(1, 300))));
             commence.then(commenceOrbital("wither", OrbitalType.WITHER, spec("wither_skulls", IntegerArgumentType.integer(1, 4000))));
             commence.then(commenceOrbital("railgun", OrbitalType.RAILGUN, spec("arrows", IntegerArgumentType.integer(1, 4000))));
             commence.then(commenceOrbital("mob", OrbitalType.MOB,
@@ -1336,12 +1352,19 @@ public class UnstableRealms implements ModInitializer {
                     }))));
 
             LiteralArgumentBuilder<ServerCommandSource> untag = literal("untag");
-            untag.then(literal("mafia").then(argument("players", EntityArgumentType.players())
+            untag.then(literal("mafia").then(argument("players", StringArgumentType.greedyString())
                     .executes(ctx -> untag(ctx, OrbitalType.MAFIA))));
-            untag.then(literal("thorns").then(argument("players", EntityArgumentType.players())
+            untag.then(literal("thorns").then(argument("players", StringArgumentType.greedyString())
                     .executes(ctx -> untag(ctx, OrbitalType.THORNS))));
-            untag.then(literal("totem_of_null").then(argument("players", EntityArgumentType.players())
+            untag.then(literal("totem_of_null").then(argument("players", StringArgumentType.greedyString())
                     .executes(ctx -> untag(ctx, OrbitalType.TOTEM_OF_NULL))));
+            untag.then(literal("chunkban").then(argument("players", StringArgumentType.word())
+                    .executes(ctx -> {
+                        String name = StringArgumentType.getString(ctx, "players");
+                        int n = ChunkBanStore.dissolve(ctx.getSource().getServer(), name);
+                        ctx.getSource().sendFeedback(() -> Text.literal("Pardoned " + name + " and cleared " + n + " curse flag(s)."), true);
+                        return n;
+                    })));
             orb.then(literal("list").executes(ctx -> {
                 ctx.getSource().sendFeedback(() -> Text.literal("Orbitals: " + String.join(", ", OrbitalType.ids())), false);
                 return OrbitalType.values().length;
@@ -1385,24 +1408,45 @@ public class UnstableRealms implements ModInitializer {
         private static int giveMafia(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
             ServerCommandSource src = ctx.getSource();
             ServerPlayerEntity player = src.getPlayerOrThrow();
-            Collection<ServerPlayerEntity> targets = EntityArgumentType.getPlayers(ctx, "players");
-            Config cfg = Config.get();
-            if (targets.size() > cfg.mafiaMaxNames) {
-                src.sendError(Text.literal("Too many names (max " + cfg.mafiaMaxNames + ")."));
-                return 0;
-            }
-            Set<String> names = new LinkedHashSet<>();
-            for (ServerPlayerEntity p : targets) names.add(p.getGameProfile().name());
+            Set<String> names = namesOf(ctx);
+            if (names == null) return 0;
+            int amount = IntegerArgumentType.getInteger(ctx, "amount");
+            boolean breakable = BoolArgumentType.getBool(ctx, "breakable");
             NbtCompound params = new NbtCompound();
             params.putString("players", String.join(",", names));
-            player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.MAFIA, true, params));
-            src.sendFeedback(() -> Text.literal("Gave you 1 x Mafia Shot targeting " + String.join(", ", names) + "."), true);
-            return 1;
+            for (int i = 0; i < amount; i++) {
+                player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.MAFIA, breakable, params));
+            }
+            src.sendFeedback(() -> Text.literal("Gave you " + amount + " x Mafia Shot targeting " + String.join(", ", names) + "."), true);
+            return amount;
         }
 
+        /**
+         * Parses space-separated player names (not live selectors, so offline names can be
+         * tagged too, same as before) from the greedy "players" argument. Returns null (after
+         * sending an error) if a token is not a plausible name or the list is too long.
+         */
         private static Set<String> namesOf(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
+            ServerCommandSource src = ctx.getSource();
             Set<String> names = new LinkedHashSet<>();
-            for (ServerPlayerEntity p : EntityArgumentType.getPlayers(ctx, "players")) names.add(p.getGameProfile().name());
+            String raw;
+            try {
+                raw = StringArgumentType.getString(ctx, "players");
+            } catch (IllegalArgumentException e) {
+                return names;
+            }
+            for (String n : raw.trim().split("\\s+")) {
+                if (n.isBlank()) continue;
+                if (!n.matches("[A-Za-z0-9_]{1,16}")) {
+                    src.sendError(Text.literal("'" + n + "' is not a valid player name."));
+                    return null;
+                }
+                names.add(n);
+            }
+            if (names.size() > Config.get().mafiaMaxNames) {
+                src.sendError(Text.literal("Too many names (max " + Config.get().mafiaMaxNames + ")."));
+                return null;
+            }
             return names;
         }
 
@@ -1426,14 +1470,64 @@ public class UnstableRealms implements ModInitializer {
             return amount;
         }
 
+        private static int giveWolf(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
+            ServerCommandSource src = ctx.getSource();
+            ServerPlayerEntity player = src.getPlayerOrThrow();
+            double x = DoubleArgumentType.getDouble(ctx, "x");
+            double y = DoubleArgumentType.getDouble(ctx, "y");
+            double z = DoubleArgumentType.getDouble(ctx, "z");
+            int wolves = IntegerArgumentType.getInteger(ctx, "wolf");
+            int amount = IntegerArgumentType.getInteger(ctx, "amount");
+            boolean breakable = BoolArgumentType.getBool(ctx, "breakable");
+            NbtCompound params = new NbtCompound();
+            params.putDouble("wx", x);
+            params.putDouble("wy", y);
+            params.putDouble("wz", z);
+            params.putInt("wolf", wolves);
+            for (int i = 0; i < amount; i++) {
+                player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.WOLVES, breakable, params));
+            }
+            src.sendFeedback(() -> Text.literal("Gave you " + amount + " x Wolf Machine Rod (" + wolves + " wolves) at "
+                    + (int) x + ", " + (int) y + ", " + (int) z + "."), true);
+            return amount;
+        }
+
+        private static int giveTotemStasis(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
+            ServerCommandSource src = ctx.getSource();
+            ServerPlayerEntity player = src.getPlayerOrThrow();
+            double x = DoubleArgumentType.getDouble(ctx, "x");
+            double y = DoubleArgumentType.getDouble(ctx, "y");
+            double z = DoubleArgumentType.getDouble(ctx, "z");
+            int amount = IntegerArgumentType.getInteger(ctx, "amount");
+            NbtCompound params = new NbtCompound();
+            params.putDouble("sx", x);
+            params.putDouble("sy", y);
+            params.putDouble("sz", z);
+            params.putString("sdim", src.getWorld().getRegistryKey().getValue().toString());
+            try {
+                var registry = ctx.getSource().getServer().getRegistryManager().get(RegistryKeys.ENCHANTMENT);
+                var curse = registry.getEntry(Enchantments.VANISHING_CURSE).orElse(null);
+                for (int i = 0; i < amount; i++) {
+                    ItemStack stack = OrbitalRodItem.create(OrbitalType.TOTEM_STASIS, false, params);
+                    if (curse != null) EnchantmentHelper.apply(stack, builder -> builder.add(curse, 1));
+                    player.getInventory().offerOrDrop(stack);
+                }
+            } catch (Exception e) {
+                for (int i = 0; i < amount; i++) {
+                    player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.TOTEM_STASIS, false, params));
+                }
+                src.sendFeedback(() -> Text.literal("Could not apply Curse of Vanishing (gave the totem without it).").formatted(Formatting.RED), false);
+            }
+            src.sendFeedback(() -> Text.literal("Gave you " + amount + " x Totem Stasis to " + (int) x + ", " + (int) y + ", " + (int) z
+                    + ". Its 'pops on death' trigger is not wired up yet.").formatted(Formatting.GRAY), true);
+            return amount;
+        }
+
         private static int giveThorns(CommandContext<ServerCommandSource> ctx) throws CommandSyntaxException {
             ServerCommandSource src = ctx.getSource();
             ServerPlayerEntity player = src.getPlayerOrThrow();
             Set<String> names = namesOf(ctx);
-            if (names.size() > Config.get().mafiaMaxNames) {
-                src.sendError(Text.literal("Too many names (max " + Config.get().mafiaMaxNames + ")."));
-                return 0;
-            }
+            if (names == null) return 0;
             int amount = IntegerArgumentType.getInteger(ctx, "amount");
             boolean breakable = BoolArgumentType.getBool(ctx, "breakable");
             NbtCompound params = new NbtCompound();
@@ -1452,12 +1546,32 @@ public class UnstableRealms implements ModInitializer {
             ServerCommandSource src = ctx.getSource();
             ServerPlayerEntity player = src.getPlayerOrThrow();
             Set<String> names = namesOf(ctx);
+            if (names == null) return 0;
+            int amount = IntegerArgumentType.getInteger(ctx, "amount");
             NbtCompound params = new NbtCompound();
             params.putString("players", String.join(",", names));
-            player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.TOTEM_OF_NULL, false, params));
-            src.sendFeedback(() -> Text.literal("Gave you 1 x Totem of Null tagging " + String.join(", ", names)
+            ItemStack stack = null;
+            try {
+                var registry = ctx.getSource().getServer().getRegistryManager().get(RegistryKeys.ENCHANTMENT);
+                var curse = registry.getEntry(Enchantments.VANISHING_CURSE).orElse(null);
+                for (int i = 0; i < amount; i++) {
+                    stack = OrbitalRodItem.create(OrbitalType.TOTEM_OF_NULL, false, params);
+                    if (curse != null) {
+                        EnchantmentHelper.apply(stack, builder -> builder.add(curse, 1));
+                    }
+                    player.getInventory().offerOrDrop(stack);
+                }
+            } catch (Exception e) {
+                // Enchantment lookup can fail across API changes; still give the totem unenchanted
+                // rather than give nothing, and say so plainly.
+                for (int i = 0; i < amount; i++) {
+                    player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.TOTEM_OF_NULL, false, params));
+                }
+                src.sendFeedback(() -> Text.literal("Could not apply Curse of Vanishing (gave the totem without it).").formatted(Formatting.RED), false);
+            }
+            src.sendFeedback(() -> Text.literal("Gave you " + amount + " x Totem of Null tagging " + String.join(", ", names)
                     + ". Its 'pops on death' trigger is not wired up yet.").formatted(Formatting.GRAY), true);
-            return 1;
+            return amount;
         }
 
         /** Edits the matching rod currently in the executor's main hand, removing the listed names. */
@@ -1472,6 +1586,7 @@ public class UnstableRealms implements ModInitializer {
             NbtComponent comp = held.get(DataComponentTypes.CUSTOM_DATA);
             NbtCompound nbt = comp != null ? comp.copyNbt() : new NbtCompound();
             Set<String> remove = namesOf(ctx);
+            if (remove == null) return 0;
             Set<String> remaining = new LinkedHashSet<>();
             for (String n : nbt.getString("players").orElse("").split(",")) {
                 if (!n.isBlank() && remove.stream().noneMatch(n.trim()::equalsIgnoreCase)) remaining.add(n.trim());
@@ -1516,6 +1631,17 @@ public class UnstableRealms implements ModInitializer {
                 case RAILGUN -> params.putInt("arrows", optInt(ctx, "arrows", 200));
                 case LIGHTNING -> params.putInt("strikes", optInt(ctx, "strikes", cfg.lightningStrikes));
                 case NULL_ORBITAL -> {
+                    String variant;
+                    try {
+                        variant = StringArgumentType.getString(ctx, "variant");
+                    } catch (IllegalArgumentException e) {
+                        variant = "cluster";
+                    }
+                    if (!variant.equals("cluster") && !variant.equals("square")) {
+                        src.sendError(Text.literal("variant must be 'cluster' or 'square'."));
+                        return null;
+                    }
+                    params.putString("variant", variant);
                     params.putInt("bots", optInt(ctx, "bots", cfg.nullDefaultBots));
                     params.putInt("portals", optInt(ctx, "portals", cfg.nullDefaultPortals));
                 }
@@ -1583,6 +1709,11 @@ public class UnstableRealms implements ModInitializer {
             Vec3d pos = new Vec3d(x, y, z);
             NbtCompound params = buildParams(ctx, type, src);
             if (params == null) return 0;
+            if (type == OrbitalType.WOLVES) {
+                params.putDouble("wx", x);
+                params.putDouble("wy", y);
+                params.putDouble("wz", z);
+            }
 
             String error = Orbitals.fire(type, (ServerWorld) src.getWorld(), player, pos, params);
             if (error != null) {
