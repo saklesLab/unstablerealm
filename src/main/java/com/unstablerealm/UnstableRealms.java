@@ -603,13 +603,23 @@ public class UnstableRealms implements ModInitializer {
     // ------------------------------------------------------------------ orbitals
 
     /**
-     * Nuke mechanics ported from Orbital+ by Jhiro, used with the author's permission
-     * (credited in fabric.mod.json). This is their "default" nuke: a few TNT hang still 67
-     * blocks above the target, then ring after ring of TNT spawn at that same point and sit
-     * still for 3 ticks before every one gets its outward velocity at once - each ring faster
-     * than the last - so the whole burst expands together and lands as concentric rings.
+     * Nuke mechanics based on Orbital+ by Jhiro, used with the author's permission (credited in
+     * fabric.mod.json). Orbital+'s pattern: TNT hang still 67 blocks above the target, then
+     * ring after ring of TNT burst outward at once, each ring faster than the last.
+     *
+     * Change from the original, so the blast is symmetric and simultaneous on any terrain: the
+     * burst now expands as a perfectly flat, gravity-free disc, then every TNT is dropped at the
+     * same instant with a vertical speed worked out so that it reaches the ground under its own
+     * landing spot exactly when its fuse ends. All of them explode on the same tick, each at
+     * ground level, instead of some hitting hills early and others still falling over valleys.
      */
     public static final class NukeOrbital {
+        private static final int FUSE = 80;
+        private static final int BURST_DELAY = 3;    // ticks held still before the burst (as in Orbital+)
+        private static final int FLAT_TICKS = 22;    // ticks of flat expansion before the drop
+        private static final double DRAG = 0.98;     // TNT's per-tick velocity multiplier
+        private static final double GRAVITY = 0.04;
+
         private NukeOrbital() {}
 
         public static String fire(ServerWorld w, ServerPlayerEntity caster, Vec3d t, NbtCompound data) {
@@ -617,33 +627,69 @@ public class UnstableRealms implements ModInitializer {
             int rings = Math.max(1, data.getInt("rings").orElse(c.nukeDefaultRings));
             double x = t.x, y = t.y + 67.0, z = t.z;
             double baseSpeed = 0.025, speedStep = 0.2;
-            Map<UUID, Vec3d> delayedVectors = new HashMap<>();
+            Map<UUID, Vec3d> burst = new HashMap<>();
             Random rnd = w.getRandom();
 
-            for (int i = 0; i < 5 && delayedVectors.size() < c.nukeMaxTnt; i++) {
-                TntEntity tnt = new TntEntity(w, x, y, z, caster);
-                tnt.setFuse(80);
-                w.spawnEntity(tnt);
-                delayedVectors.put(tnt.getUuid(), Vec3d.ZERO);
+            for (int i = 0; i < 5 && burst.size() < c.nukeMaxTnt; i++) {
+                burst.put(spawn(w, caster, x, y, z).getUuid(), Vec3d.ZERO);
             }
-            for (int r = 1; r <= rings && delayedVectors.size() < c.nukeMaxTnt; r++) {
+            for (int r = 1; r <= rings && burst.size() < c.nukeMaxTnt; r++) {
                 double ringSpeed = baseSpeed + r * speedStep;
                 int tntCount = 90 + (r - 1);
-                for (int i = 0; i < tntCount && delayedVectors.size() < c.nukeMaxTnt; i++) {
+                for (int i = 0; i < tntCount && burst.size() < c.nukeMaxTnt; i++) {
                     double angle = rnd.nextDouble() * Math.PI * 2;
-                    TntEntity tnt = new TntEntity(w, x, y, z, caster);
-                    tnt.setFuse(80);
-                    w.spawnEntity(tnt);
-                    delayedVectors.put(tnt.getUuid(), new Vec3d(Math.cos(angle) * ringSpeed, 0, Math.sin(angle) * ringSpeed));
+                    burst.put(spawn(w, caster, x, y, z).getUuid(),
+                            new Vec3d(Math.cos(angle) * ringSpeed, 0, Math.sin(angle) * ringSpeed));
                 }
             }
-            Scheduler.later(3, () -> {
-                for (Map.Entry<UUID, Vec3d> e : delayedVectors.entrySet()) {
-                    Entity ent = w.getEntity(e.getKey());
-                    if (ent instanceof TntEntity tnt) tnt.setVelocity(e.getValue());
+
+            Scheduler.later(BURST_DELAY, () -> {
+                for (Map.Entry<UUID, Vec3d> e : burst.entrySet()) {
+                    if (w.getEntity(e.getKey()) instanceof TntEntity tnt) {
+                        tnt.setVelocity(e.getValue());
+                        tnt.velocityDirty = true;
+                    }
                 }
             });
+            double fallbackGround = t.y;
+            Scheduler.later(BURST_DELAY + FLAT_TICKS, () -> drop(w, burst.keySet(), fallbackGround));
             return null;
+        }
+
+        /** Spawns a motionless, gravity-free primed TNT so every piece starts from identical conditions. */
+        private static TntEntity spawn(ServerWorld w, ServerPlayerEntity caster, double x, double y, double z) {
+            TntEntity tnt = new TntEntity(w, x, y, z, caster);
+            tnt.setVelocity(Vec3d.ZERO);
+            tnt.setNoGravity(true);
+            tnt.setFuse(FUSE);
+            w.spawnEntity(tnt);
+            return tnt;
+        }
+
+        /**
+         * Gives every TNT the vertical speed that lands it on the ground under its own landing
+         * spot at the very tick its fuse runs out. Per tick TNT does: v -= gravity; move by v;
+         * v *= drag - so over k ticks the horizontal travel is v*(1-drag^k)/(1-drag), and the
+         * vertical speed needed to cover a drop D is solved from the same series.
+         */
+        private static void drop(ServerWorld w, Set<UUID> ids, double fallbackGroundY) {
+            int k = FUSE - (BURST_DELAY + FLAT_TICKS);
+            double span = (1 - Math.pow(DRAG, k)) / (1 - DRAG);
+            double terminal = GRAVITY / (1 - DRAG);
+            for (UUID id : ids) {
+                if (!(w.getEntity(id) instanceof TntEntity tnt)) continue;
+                Vec3d v = tnt.getVelocity();
+                int bx = (int) Math.floor(tnt.getX() + v.x * span);
+                int bz = (int) Math.floor(tnt.getZ() + v.z * span);
+                double groundY = w.getChunkManager().isChunkLoaded(bx >> 4, bz >> 4)
+                        ? w.getTopY(Heightmap.Type.MOTION_BLOCKING, bx, bz)
+                        : fallbackGroundY;
+                double drop = groundY - tnt.getY();
+                double vy = (drop + terminal * k) / span - terminal + GRAVITY;
+                tnt.setNoGravity(false);
+                tnt.setVelocity(v.x, vy, v.z);
+                tnt.velocityDirty = true;
+            }
         }
     }
 
@@ -662,8 +708,9 @@ public class UnstableRealms implements ModInitializer {
             for (double y = top + 60; y > top; y -= 2) {
                 w.spawnParticles(ParticleTypes.CLOUD, x, y, z, 1, 0.1, 0, 0.1, 0);
             }
+            // Launch and the first explosions happen together, on this very tick.
             launch(w, x, t.y, z, c);
-            Scheduler.later(Math.max(1, c.stabStartDelayTicks), () -> shaft(w, caster, x, z, top, step, charges, 0, rnd));
+            shaft(w, caster, x, z, top, step, charges, 0, rnd);
             return null;
         }
 
@@ -1504,19 +1551,8 @@ public class UnstableRealms implements ModInitializer {
             params.putDouble("sy", y);
             params.putDouble("sz", z);
             params.putString("sdim", src.getWorld().getRegistryKey().getValue().toString());
-            try {
-                var curse = ctx.getSource().getServer().getRegistryManager()
-                        .getOptionalEntry(Enchantments.VANISHING_CURSE).orElse(null);
-                for (int i = 0; i < amount; i++) {
-                    ItemStack stack = OrbitalRodItem.create(OrbitalType.TOTEM_STASIS, false, params);
-                    if (curse != null) EnchantmentHelper.apply(stack, builder -> builder.add(curse, 1));
-                    player.getInventory().offerOrDrop(stack);
-                }
-            } catch (Exception e) {
-                for (int i = 0; i < amount; i++) {
-                    player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.TOTEM_STASIS, false, params));
-                }
-                src.sendFeedback(() -> Text.literal("Could not apply Curse of Vanishing (gave the totem without it).").formatted(Formatting.RED), false);
+            for (int i = 0; i < amount; i++) {
+                player.getInventory().offerOrDrop(OrbitalRodItem.create(OrbitalType.TOTEM_STASIS, false, params));
             }
             src.sendFeedback(() -> Text.literal("Gave you " + amount + " x Totem Stasis to " + (int) x + ", " + (int) y + ", " + (int) z
                     + ". Its 'pops on death' trigger is not wired up yet.").formatted(Formatting.GRAY), true);
