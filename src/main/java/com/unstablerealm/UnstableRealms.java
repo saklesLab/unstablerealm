@@ -267,6 +267,8 @@ public class UnstableRealms implements ModInitializer {
         public int witherPerTick = 6;
         public double witherSpeed = 1.3;
         public double witherConvergeRadius = 8;
+        public double witherCircularRange = 100;       // circular variant: diameter of the impact circle, in blocks (Orbital+ default)
+        public int witherCircularDelayTicks = 40;      // circular variant: 2 second wait before the volley (Orbital+ default)
 
         // railgun - fast, one-shot arrows
         public int railgunMaxArrows = 4000;
@@ -791,13 +793,53 @@ public class UnstableRealms implements ModInitializer {
         }
     }
 
-    /** A ball of particles spins above, then real wither skulls converge tightly onto one point. */
+    /**
+     * Two variants, picked when the rod is made:
+     *  - "circular": the pattern from Orbital+ by Jhiro, used with the author's permission
+     *    (credited in fabric.mod.json). After a short wait, a volley of charged skulls spawns
+     *    at one point 57 blocks above the target and flies outward in a downward cone, so they
+     *    land spread across a circle (default 100 blocks wide).
+     *  - "straight": this mod's original version - a spinning ball of soul fire, then skulls
+     *    stream down and converge tightly onto the target.
+     * Rods made before variants existed have no variant stored, so they stay "straight".
+     */
     public static final class WitherOrbital {
         private WitherOrbital() {}
 
         public static String fire(ServerWorld w, ServerPlayerEntity caster, Vec3d t, NbtCompound data) {
             Config c = Config.get();
             int skulls = Math.min(data.getInt("skulls").orElse(100), c.witherMaxSkulls);
+            String variant = data.getString("variant").orElse("straight");
+            if (variant.equals("circular")) return fireCircular(w, t, skulls, c);
+            return fireStraight(w, caster, t, skulls, c);
+        }
+
+        private static String fireCircular(ServerWorld w, Vec3d t, int skulls, Config c) {
+            double spawnX = t.x, spawnY = t.y + 57.0, spawnZ = t.z;
+            // The cone is chosen so the skulls reach the ground within "range" blocks across.
+            double k = c.witherCircularRange / 2.0 / 57.0;
+            double rangeRatio = 1.0 - 1.0 / Math.sqrt(k * k + 1.0);
+            double speed = 1.25;
+            Random rnd = w.getRandom();
+
+            Scheduler.later(Math.max(1, c.witherCircularDelayTicks), () -> {
+                for (int i = 0; i < skulls; i++) {
+                    double y = -1.0 + rnd.nextDouble() * rangeRatio;
+                    double theta = rnd.nextDouble() * 2.0 * Math.PI;
+                    double radiusAtY = Math.sqrt(Math.max(0.0, 1.0 - y * y));
+                    WitherSkullEntity skull = EntityType.WITHER_SKULL.create(w, SpawnReason.COMMAND);
+                    if (skull == null) continue;
+                    skull.setCharged(true);
+                    skull.setInvulnerable(true);
+                    skull.setPosition(spawnX, spawnY, spawnZ);
+                    skull.setVelocity(Math.cos(theta) * radiusAtY * speed, y * speed, Math.sin(theta) * radiusAtY * speed);
+                    w.spawnEntity(skull);
+                }
+            });
+            return null;
+        }
+
+        private static String fireStraight(ServerWorld w, ServerPlayerEntity caster, Vec3d t, int skulls, Config c) {
             int per = Math.max(1, c.witherPerTick);
             double bx = t.x, by = t.y + c.witherBallHeight, bz = t.z;
             Random rnd = w.getRandom();
@@ -1288,6 +1330,9 @@ public class UnstableRealms implements ModInitializer {
             addInt(lore, nbt, "rings", "Rings");
             addInt(lore, nbt, "wolf", "Wolves");
             addInt(lore, nbt, "skulls", "Skulls");
+            if (type == OrbitalType.WITHER && nbt.getString("variant").isPresent()) {
+                lore.add(line("Variant: " + nbt.getString("variant").orElse(""), Formatting.GOLD));
+            }
             addInt(lore, nbt, "arrows", "Arrows");
             if (nbt.getString("mob_type").isPresent()) {
                 lore.add(line("Mob: " + nbt.getString("mob_type").orElse("") + " x" + nbt.getInt("mob_amount").orElse(1), Formatting.GOLD));
@@ -1322,6 +1367,8 @@ public class UnstableRealms implements ModInitializer {
      * executor to the given coordinates, same logic as the rod.
      */
     public static final class UnstableCommand {
+        private static final SuggestionProvider<ServerCommandSource> WITHER_VARIANTS =
+                (ctx, builder) -> CommandSource.suggestMatching(List.of("circular", "straight"), builder);
         private static final SuggestionProvider<ServerCommandSource> MOBS =
                 (ctx, builder) -> CommandSource.suggestIdentifiers(Registries.ENTITY_TYPE.getIds(), builder);
 
@@ -1342,7 +1389,9 @@ public class UnstableRealms implements ModInitializer {
                     .then(argument("wolf", IntegerArgumentType.integer(1, 300))
                     .then(argument("amount", IntegerArgumentType.integer(1, 64))
                     .then(argument("breakable", BoolArgumentType.bool()).executes(ctx -> giveWolf(ctx)))))))));
-            give.then(giveOrbital("wither", OrbitalType.WITHER, true, spec("wither_skulls", IntegerArgumentType.integer(1, 4000))));
+            give.then(giveOrbital("wither", OrbitalType.WITHER, true,
+                    spec("variant", StringArgumentType.word(), WITHER_VARIANTS),
+                    spec("skulls", IntegerArgumentType.integer(1, 4000))));
             give.then(giveOrbital("railgun", OrbitalType.RAILGUN, true, spec("arrows", IntegerArgumentType.integer(1, 4000))));
             give.then(giveOrbital("mob", OrbitalType.MOB, true,
                     spec("mobtype", IdentifierArgumentType.identifier(), MOBS),
@@ -1378,7 +1427,9 @@ public class UnstableRealms implements ModInitializer {
             commence.then(commenceOrbital("nuke", OrbitalType.NUKE, spec("rings", IntegerArgumentType.integer(1, 100))));
             commence.then(commenceOrbital("stab", OrbitalType.STAB));
             commence.then(commenceOrbital("wolf", OrbitalType.WOLVES, spec("wolf", IntegerArgumentType.integer(1, 300))));
-            commence.then(commenceOrbital("wither", OrbitalType.WITHER, spec("wither_skulls", IntegerArgumentType.integer(1, 4000))));
+            commence.then(commenceOrbital("wither", OrbitalType.WITHER,
+                    spec("variant", StringArgumentType.word(), WITHER_VARIANTS),
+                    spec("skulls", IntegerArgumentType.integer(1, 4000))));
             commence.then(commenceOrbital("railgun", OrbitalType.RAILGUN, spec("arrows", IntegerArgumentType.integer(1, 4000))));
             commence.then(commenceOrbital("mob", OrbitalType.MOB,
                     spec("mobtype", IdentifierArgumentType.identifier(), MOBS),
@@ -1663,7 +1714,20 @@ public class UnstableRealms implements ModInitializer {
             switch (type) {
                 case NUKE -> params.putInt("rings", optInt(ctx, "rings", cfg.nukeDefaultRings));
                 case WOLVES -> params.putInt("wolf", optInt(ctx, "wolf", 20));
-                case WITHER -> params.putInt("skulls", optInt(ctx, "wither_skulls", 100));
+                case WITHER -> {
+                    String variant;
+                    try {
+                        variant = StringArgumentType.getString(ctx, "variant").toLowerCase(Locale.ROOT);
+                    } catch (IllegalArgumentException e) {
+                        variant = "circular";
+                    }
+                    if (!variant.equals("circular") && !variant.equals("straight")) {
+                        src.sendError(Text.literal("variant must be 'circular' or 'straight'."));
+                        return null;
+                    }
+                    params.putString("variant", variant);
+                    params.putInt("skulls", optInt(ctx, "skulls", 100));
+                }
                 case RAILGUN -> params.putInt("arrows", optInt(ctx, "arrows", 200));
                 case LIGHTNING -> params.putInt("strikes", optInt(ctx, "strikes", cfg.lightningStrikes));
                 case NULL_ORBITAL -> {
